@@ -69,8 +69,8 @@ def run(rom, lua, timeout=300, load=None, outdir=None, tag=""):
         lp = os.path.join(td, "s.lua"); op = os.path.join(td, "o.txt")
         open(lp, "w").write(full)
         with open(op, "w") as fo:   # stdout 必须重定向到文件（接管道会无输出）
-            subprocess.run([MESEN, "--testrunner", rom, lp], stdout=fo,
-                           stderr=subprocess.DEVNULL, timeout=timeout, cwd=td)
+            subprocess.run([MESEN, "--testrunner", f"--timeout={int(timeout)}", rom, lp], stdout=fo,
+                           stderr=subprocess.DEVNULL, timeout=timeout + 30, cwd=td)
         r = Result()
         for ln in open(op, encoding="utf-8", errors="replace"):
             ln = ln.rstrip("\n")

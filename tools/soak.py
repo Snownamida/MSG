@@ -47,7 +47,7 @@ on_frame(function(f)
 end)
 """
 
-SEG = 15000     # Mesen --testrunner 单次约 2.2 万帧就会自己退出，所以分段跑、用存档接力
+SEG = 15000     # 分段跑、用存档接力（早先以为 Mesen 有帧数上限；其实是默认超时，emu.run 已传 --timeout。保留分段只为中途能看到进度）
 
 if __name__ == "__main__":
     rom = sys.argv[1]; frames = int(sys.argv[2]) if len(sys.argv) > 2 else 60000
