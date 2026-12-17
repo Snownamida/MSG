@@ -1,19 +1,9 @@
 # 游戏 ROM —— 请自备，切勿提交（版权）
 *.nes
 
-# 中间产物(批次/早期单章实验/冗余渲染版;定稿见 struct_full 与 docs/)
-translation/batches/
-translation/out/
-translation/ch1/
-reversing/data/chapter_map.md
-
-# 实验性 PoC / 预览截图与日志
-patch_poc.py
-preview/
+# 构建产物 / 测试截图 / 存档
+build/
 
 # Python / macOS
 __pycache__/
 .DS_Store
-
-# 白盒遍历图(含译文)
-reversing/data/chapter_tree.txt

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Mesen 无头驱动：跑一段 Lua，拿回 stdout / 截图 / 存档。
+
+用法（库）：
+    from emu import run
+    r = run(rom, lua_body, frames=600, inputs="mashA", load="x.mss", save="y.mss")
+    r.out  -> stdout 文本行；r.shots -> {tag: png路径}
+
+Lua 侧可用的预置函数：rd(a) wr(a,v) shot(tag) log(fmt,...) press(buttons) 以及回调注册
+on_frame(fn)（每帧末调用，参数=帧号）。脚本结束用 finish()。
+"""
+import os, re, subprocess, tempfile, sys
+
+MESEN = "/Applications/Mesen.app/Contents/MacOS/Mesen"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ORIG = os.path.join(ROOT, "roms", "Metal Slader Glory (Japan).nes")
+
+PRELUDE = r'''
+local M = emu.memType.nesMemory
+local MD = emu.memType.nesDebug
+function rd(a) return emu.read(a, MD) end
+function rdw(a) return emu.read(a, MD) + emu.read(a+1, MD)*256 end
+function wr(a,v) emu.write(a, v, MD) end
+function log(...) print(string.format(...)) end
+local function _hex(s) local t={} for i=1,#s do t[i]=string.format("%02x",s:byte(i)) end return table.concat(t) end
+local function _unhex(h) local b={} for i=1,#h,2 do b[#b+1]=string.char(tonumber(h:sub(i,i+1),16)) end return table.concat(b) end
+function shot(tag) print("@SHOT "..tag.." ".._hex(emu.takeScreenshot())) end
+FRAME = 0
+local _pad = {}
+function press(t) _pad = t or {} end          -- press{a=true,down=true}
+emu.addEventCallback(function() emu.setInput(_pad, 0) end, emu.eventType.inputPolled)
+local _fcb = {}
+function on_frame(fn) _fcb[#_fcb+1] = fn end
+local _want_save, _want_load = nil, __LOAD__
+function save_state(tag) _want_save = tag end
+-- 存/读档必须在 CPU exec 回调里做：挂在 NMI 入口
+local _nmi = rdw(0xFFFA)
+emu.addMemoryCallback(function()
+  if _want_load then local h=_want_load; _want_load=nil; emu.loadSavestate(_unhex(h)) return end
+  if _want_save then local t=_want_save; _want_save=nil; print("@STATE "..t.." ".._hex(emu.createSavestate())) end
+end, emu.callbackType.exec, _nmi, _nmi)
+-- 帧号从「游戏第一次打开渲染」（PPUMASK 影子 $01 非 0）那一帧开始数：补丁的引导段和
+-- 初始化清屏会比原版多花几帧，这样原版与构建版的帧号、按键时刻才对得上。
+-- SYNC=false 时从上电（或读档）数起。
+local _started = (SYNC == false)
+emu.addEventCallback(function()
+  if not _started then
+    if emu.read(0x01, MD) % 32 >= 8 then _started = true else return end
+  end
+  FRAME = FRAME + 1
+  for _,fn in ipairs(_fcb) do fn(FRAME) end
+end, emu.eventType.endFrame)
+function finish() emu.stop(0) end
+'''
+
+class Result:
+    def __init__(self): self.out=[]; self.shots={}; self.states={}
+
+def run(rom, lua, timeout=300, load=None, outdir=None, tag=""):
+    """跑 Lua；load=存档文件路径(可选)。截图写到 outdir。"""
+    rom = os.path.abspath(rom)
+    loadhex = "nil"
+    if load:
+        loadhex = '"' + open(load, "rb").read().hex() + '"'
+    full = PRELUDE.replace("__LOAD__", loadhex) + "\n" + lua
+    outdir = outdir or os.path.join(ROOT, "build", "shots")
+    os.makedirs(outdir, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        lp = os.path.join(td, "s.lua"); op = os.path.join(td, "o.txt")
+        open(lp, "w").write(full)
+        with open(op, "w") as fo:   # stdout 必须重定向到文件（接管道会无输出）
+            subprocess.run([MESEN, "--testrunner", rom, lp], stdout=fo,
+                           stderr=subprocess.DEVNULL, timeout=timeout, cwd=td)
+        r = Result()
+        for ln in open(op, encoding="utf-8", errors="replace"):
+            ln = ln.rstrip("\n")
+            if ln.startswith("@SHOT "):
+                _, t, h = ln.split(" ", 2)
+                p = os.path.join(outdir, f"{tag}{t}.png")
+                open(p, "wb").write(bytes.fromhex(h)); r.shots[t] = p
+            elif ln.startswith("@STATE "):
+                _, t, h = ln.split(" ", 2); r.states[t] = bytes.fromhex(h)
+            elif ln.startswith("[CPU] Uninit"): pass
+            else: r.out.append(ln)
+        return r
+
+if __name__ == "__main__":
+    rom = sys.argv[1]; lua = open(sys.argv[2]).read()
+    r = run(rom, lua, load=sys.argv[3] if len(sys.argv) > 3 else None)
+    print("\n".join(r.out)); print(r.shots)
