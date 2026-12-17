@@ -1,76 +1,99 @@
 #!/usr/bin/env python3
-"""构建汉化 ROM（原理见 docs/HACK.md）。
+"""由原版 ROM 构建汉化 ROM。原理见 docs/HACK.md。
 
-    python3 hack/build.py --mode zh        --out build/zh.nes      正式中文版
-    python3 hack/build.py --mode identity  --out build/msg.nes     恒等：原文按新编码重写，应与原版逐像素一致
-    python3 hack/build.py --mode stress    --out build/stress.nes  压力恒等：每个字都强制走页标记
-    --stage 1  只做扩容 + ExRAM 工作内存重定位
-    --stage 2  再加扩展属性渲染（文本不动）
-    --stage 3  全部（默认）
+    python3 hack/build.py                    中文版 -> build/zh.nes
+    python3 hack/build.py --mode identity    恒等版：原文按新编码重写一遍，画面应与原版逐像素一致（回归用）
+    python3 hack/build.py --mode stress      压力恒等版：同上，但每个字都强制走字库页
+    python3 hack/build.py --stage 1          只做第一步（扩容 + 工作内存搬家），查「漏网访问」用
+    python3 hack/build.py --stage 2          做到第二步（再加扩展属性渲染，文本不动）
+
+三步分别对应 docs/HACK.md 的 3.3 / 3.4 / 3.5 节。
 """
 import os, sys, subprocess, argparse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import codemap as T
+import codemap, text, zh, font
 from d6502 import ORIG
+from zh import NPAGES, MARK_LO, VBLK, SLOT_LO, SLOT_HI
 
 HACK = os.path.join(ROOT, "hack")
 BUILD = os.path.join(ROOT, "build")
-PRG_BANKS, CHR_4K = 128, 256          # 扩到 PRG 1MB / CHR 1MB（MMC5 上限）
-NEW_CODE_BANK = 64                    # 新代码所在 PRG bank
+
+PRG_BANKS, CHR_BANKS = 128, 256       # 8KB 的 PRG bank 数 / 4KB 的 CHR bank 数：各 1MB，MMC5 的上限
+CODE_BANK = 64                        # 引导段 + 卡带 RAM 代码的镜像
+TEXT_BANK = 65                        # 新的句子数据从这个 bank 起
+FONT_BANK = 128                       # 字库第 0 页所在的 CHR bank；第 p 页 = FONT_BANK + p
+RAM_ORG = 0x6000                      # 卡带 RAM 代码的运行地址
+NOP = 0xEA
+
+def jmp(a): return [0x4C, a & 255, a >> 8]
+def jsr(a): return [0x20, a & 255, a >> 8]
+def rel(frm, to):
+    """位于 frm 的 2 字节分支指令跳到 to 的偏移量"""
+    d = to - (frm + 2); assert -128 <= d <= 127; return d & 0xFF
 
 class Rom:
+    """原版 ROM 扩容后的可改写镜像"""
     def __init__(self, path=ORIG):
         d = open(path, "rb").read()
         self.hdr = bytearray(d[:16])
         self.prg = bytearray(d[16:16+0x80000]) + bytearray(b"\xFF" * 0x80000)
         self.chr = bytearray(d[16+0x80000:]) + bytearray(0x80000)
-        assert len(self.prg) == PRG_BANKS*0x2000 and len(self.chr) == CHR_4K*0x1000
-    def off(self, bank, cpu):          # (bank, CPU 地址) -> PRG 偏移
-        return bank*0x2000 + (cpu & 0x1FFF)
-    def patch(self, bank, cpu, new, old=None):
-        o = self.off(bank, cpu); new = bytes(new)
-        if old is not None:
-            assert bytes(self.prg[o:o+len(old)]) == bytes(old), \
-                f"补丁点 {bank}:{cpu:04X} 原字节不符: {self.prg[o:o+len(old)].hex()} != {bytes(old).hex()}"
-        self.prg[o:o+len(new)] = new
+        assert len(self.prg) == PRG_BANKS*0x2000 and len(self.chr) == CHR_BANKS*0x1000
+
+    def patch(self, bank, cpu, new, old):
+        """在 (PRG bank, CPU 地址) 处写入 new；old 是那里原来应有的字节，不符就报错（防止补错地方）"""
+        o = bank*0x2000 + (cpu & 0x1FFF)
+        assert bytes(self.prg[o:o+len(old)]) == bytes(old), \
+            f"补丁点 {bank}:${cpu:04X} 的原字节不符：{self.prg[o:o+len(old)].hex()} != {bytes(old).hex()}"
+        self.prg[o:o+len(new)] = bytes(new)
+
+    def tile(self, page, t):
+        """字库第 page 页第 t 个 tile 在 CHR 里的切片"""
+        o = (FONT_BANK + page)*0x1000 + t*16
+        return slice(o, o + 16)
+
     def save(self, path):
-        self.prg[127*0x2000:] = self.prg[63*0x2000:64*0x2000]   # 上电时 $E000 映射末 bank，须与 bank63 一致
-        self.hdr[4] = PRG_BANKS // 2; self.hdr[5] = CHR_4K // 2
+        # 上电时 MMC5 把最后一个 PRG bank 映射到 $E000，复位向量从那里读，所以它必须是 bank 63 的副本
+        self.prg[127*0x2000:] = self.prg[63*0x2000:64*0x2000]
+        self.hdr[4] = PRG_BANKS // 2; self.hdr[5] = CHR_BANKS // 2
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         open(path, "wb").write(bytes(self.hdr) + bytes(self.prg) + bytes(self.chr))
 
 def assemble():
+    """汇编 ram.s -> (bank 64 的 8KB 镜像, 符号表)。字的编码常数从这里传给汇编器，只在 tools/zh.py 定义一次。"""
     os.makedirs(BUILD, exist_ok=True)
-    o = os.path.join(BUILD, "ram.o"); b = os.path.join(BUILD, "ram.bin"); m = os.path.join(BUILD, "ram.map")
-    subprocess.run(["ca65", "-g", "-o", o, os.path.join(HACK, "ram.s")], check=True)
-    subprocess.run(["ld65", "-C", os.path.join(HACK, "msg.cfg"), "-o", b, "-m", m, "-Ln", os.path.join(BUILD, "ram.lbl"), o], check=True)
-    syms = {}
-    for ln in open(os.path.join(BUILD, "ram.lbl")):
-        _, addr, name = ln.split(); syms[name.lstrip(".")] = int(addr, 16)
-    return open(b, "rb").read(), syms
+    p = lambda name: os.path.join(BUILD, name)
+    defs = [f"-D{k}={v}" for k, v in dict(NPAGES=NPAGES, MARK_LO=MARK_LO, VBLK=VBLK).items()]
+    subprocess.run(["ca65", "-g", *defs, "-o", p("ram.o"), os.path.join(HACK, "ram.s")], check=True)
+    subprocess.run(["ld65", "-C", os.path.join(HACK, "msg.cfg"), "-o", p("ram.bin"), "-m", p("ram.map"),
+                    "-Ln", p("ram.lbl"), p("ram.o")], check=True)
+    sym = {}
+    for ln in open(p("ram.lbl")):
+        _, addr, name = ln.split(); sym[name.lstrip(".")] = int(addr, 16)
+    return bytearray(open(p("ram.bin"), "rb").read()), sym
 
-def relocate_exram(rom):
-    """原版把 MMC5 ExRAM 当工作内存（$5104=2）。汉化要把 ExRAM 让给「逐格字库页」，
-    所以把所有 $5B00-$5FFF 的访问整体 +$2000 搬到卡带 RAM $7B00-$7FFF。"""
-    sites = T.exram_sites()
-    for b, a, v in sites:
-        o = rom.off(b, a)
-        assert rom.prg[o+1] | rom.prg[o+2] << 8 == v
+# ------------------------------------------------------------------ 第一步
+def boot_and_relocate(rom, sym):
+    """复位流程末尾转去引导段；原版放在 ExRAM 的工作内存整体搬到卡带 RAM。"""
+    assert sym["boot"] == 0xA000
+    # 原：LDA #$C0 / STA $4017 / JMP $EC12   改：LDA #$C0 / STA $5115（bank 64 -> $A000）/ JMP $A000
+    rom.patch(63, 0xE9BB, [0xA9, 0xC0, 0x8D, 0x15, 0x51, 0x4C, 0x00, 0xA0],
+                          [0xA9, 0xC0, 0x8D, 0x17, 0x40, 0x4C, 0x12, 0xEC])
+    sites = codemap.exram_sites()
+    for bank, cpu, operand in sites:              # 绝对寻址的 $5B00-$5FFF -> $7B00-$7FFF：操作数高字节 +$20
+        o = bank*0x2000 + (cpu & 0x1FFF)
+        assert rom.prg[o+1] | rom.prg[o+2] << 8 == operand
         rom.prg[o+2] += 0x20
-    rom.patch(61, 0x8B21, [0xA9, 0x7D], [0xA9, 0x5D])     # 用立即数拼出的指针 $5D24 -> $7D24
-    return len(sites)
+    rom.patch(61, 0x8B21, [0xA9, 0x7D], [0xA9, 0x5D])     # 唯一一处用立即数拼出来的指针：$5D24 -> $7D24
+    print(f"工作内存搬家：改了 {len(sites) + 1} 处")
 
-FONT_BASE = 128                       # 扩展属性模式下的「第 0 页」= 原字库 bank0 的副本；第 p 页 = FONT_BASE+p
-NPAGES = 12
-
-def jmp(a): return [0x4C, a & 255, a >> 8]
-def jsr(a): return [0x20, a & 255, a >> 8]
-
-def exattr_hooks(rom, sym):
-    """阶段二：对话区用 MMC5 扩展属性模式渲染，逐格字库页由 ram.s 维护。"""
-    NOP = 0xEA
+# ------------------------------------------------------------------ 第二步
+def render_hooks(rom, sym):
+    """NMI、分屏 IRQ、三条写屏路径的钩子。各钩子做什么见 ram.s。"""
     rom.patch(63, 0xE9C3, jmp(sym["nmi_entry"]) + [NOP]*3, [0x85, 0xB3, 0x86, 0xB5, 0x84, 0xB4])
     rom.patch(63, 0xEBBB, jmp(sym["nmi_tail"]), [0xEE, 0x4C, 0x04])
+    # 下面三处替换的是原版的延时循环，钩子里的周期数与原版严格相等
     rom.patch(63, 0xF986, jsr(sym["irq_d4"]) + [NOP]*2, [0xA0, 0x04, 0x20, 0xD7, 0xFF])
     rom.patch(63, 0xF999, jsr(sym["irq_d7"]) + [NOP]*2, [0xA0, 0x07, 0x20, 0xD7, 0xFF])
     rom.patch(63, 0xFF8D, [0xAC, 0x35, 0x06] + jsr(sym["irq_mode"]) + [NOP]*2,
@@ -78,19 +101,12 @@ def exattr_hooks(rom, sym):
     rom.patch(63, 0xE5C4, jsr(sym["w2_wrap"]), [0x20, 0xE5, 0xE6])
     rom.patch(63, 0xE69D, jsr(sym["w2_wrap"]), [0x20, 0xE5, 0xE6])
     rom.patch(63, 0xE384, jmp(sym["w3_row"]), [0xAE, 0x26, 0x06])
-    base = bytes(rom.chr[0:0x1000])
-    for p in range(NPAGES + 1):
-        rom.chr[(FONT_BASE+p)*0x1000:(FONT_BASE+p+1)*0x1000] = base
+    for p in range(NPAGES + 1):                   # 字库页先全部填成原字库，保证画面不变
+        rom.chr[(FONT_BANK+p)*0x1000:(FONT_BANK+p+1)*0x1000] = rom.chr[0:0x1000]
 
-MARK_LO, VBLK = 0xF0, 0x0C            # 与 ram.s 一致
-TEXT_BANK0 = 65                       # 新块串从 PRG bank 65 起存放
-SLOT_LO, SLOT_HI = 0x20, 0xEF         # 每页可放字形的 tile 码范围（其余码位保持与第 0 页相同）
-
+# ------------------------------------------------------------------ 第三步
 def text_hooks(rom, sym):
-    """阶段三：排版例程识别页标记；对话框影子缓冲改用标记数组；块->PPU串 走钩子（虚拟字块）。"""
-    NOP = 0xEA
-    def rel(frm, to):                 # 分支指令（位于 frm，2 字节）到 to 的偏移
-        d = to - (frm + 2); assert -128 <= d <= 127; return d & 0xFF
+    """排版例程认页标记；对话框的标记影子改成数组；取块走钩子（虚拟字块、中文名字）。"""
     im = jsr(sym["is_mark"])
     rom.patch(62, 0x92F4, jsr(sym["e1_mark"]) + [0x90, rel(0x92F7, 0x9322)] + jmp(0x92E7),
                           [0xC9, 0x0E, 0xD0, 0x13, 0x85, 0x27, 0x20, 0x48])
@@ -109,28 +125,25 @@ def text_hooks(rom, sym):
     rom.patch(63, 0xEFB9, jmp(sym["blk_hook"]), [0x86, 0x80, 0x84])
 
 def font_pages(rom):
-    """第 0 页 = 原字库，但把页标记码位抹成空白；第 1..N 页先整页复制第 0 页。"""
-    b0 = FONT_BASE*0x1000
+    """第 0 页 = 原字库去掉页标记那几个码位的字形；第 1..N 页先整页复制第 0 页。"""
     blank = bytes(rom.chr[0xFE*16:0xFE*16+16])
-    rom.chr[b0:b0+0x1000] = rom.chr[0:0x1000]
-    for t in range(MARK_LO, MARK_LO+NPAGES):
-        rom.chr[b0+t*16:b0+t*16+16] = blank
-        # 原 bank0 也抹掉：分屏 IRQ 重新打开渲染后的第一条扫描线，MMC5 还没进入 in-frame，
-        # 头 3 格取不到扩展属性，会按普通模式从 bank0 取 tile——那里的页标记也必须是空白
+    rom.chr[rom.tile(0, 0).start:rom.tile(1, 0).start] = rom.chr[0:0x1000]
+    for t in range(MARK_LO, MARK_LO + NPAGES):
+        rom.chr[rom.tile(0, t)] = blank
+        # 原 bank 0 里也要抹掉：分屏 IRQ 重新打开渲染后的第一条扫描线，MMC5 头 3 格取不到扩展属性，
+        # 会按普通模式从 bank 0 取 tile，那里的页标记不抹掉就会闪出半行原来的汉字
         rom.chr[t*16:t*16+16] = blank
-    for p in range(1, NPAGES+1):
-        rom.chr[(FONT_BASE+p)*0x1000:(FONT_BASE+p+1)*0x1000] = rom.chr[b0:b0+0x1000]
+    page0 = bytes(rom.chr[rom.tile(0, 0).start:rom.tile(1, 0).start])
+    for p in range(1, NPAGES + 1):
+        rom.chr[rom.tile(p, 0).start:rom.tile(p, 0).start + 0x1000] = page0
 
-def set_glyph(rom, page, tile, data16):
-    o = (FONT_BASE+page)*0x1000 + tile*16; rom.chr[o:o+16] = data16
-
-class TextWriter:
-    """把块串写进新 PRG bank，并改写库1 表项。"""
+class SentenceWriter:
+    """把新的块串依次写进 TEXT_BANK 起的 PRG bank，并改写库1 里该句的指针"""
     def __init__(self, rom, T):
-        self.rom, self.T = rom, T; self.bank = TEXT_BANK0; self.pos = 0
+        self.rom, self.T = rom, T; self.bank = TEXT_BANK; self.pos = 0
     def put(self, idx, data):
         data = bytes(data) + b"\x00"
-        if self.pos + len(data) > 0x2000: self.bank += 1; self.pos = 0
+        if self.pos + len(data) > 0x2000: self.bank += 1; self.pos = 0     # 块串不能跨 bank
         assert self.bank < 127
         o = self.bank*0x2000 + self.pos
         self.rom.prg[o:o+len(data)] = data
@@ -138,96 +151,83 @@ class TextWriter:
         self.rom.prg[e:e+3] = bytes([self.bank, self.pos & 0xFF, self.pos >> 8])
         self.pos += len(data)
 
-def blk_code(b):                      # 块号 -> 块串字节
-    return [b] if b < 0x80 else [0x80 | b >> 8, b & 0xFF]
-
-def identity_text(rom, stress=False):
-    """恒等测试：把原版每句按「虚拟字块」重新编码（文字不变）。用于验证整条新渲染链
-    与原版逐像素一致——原文里码位 $F0-$FB 的 12 个汉字挪到第 1 页，其余字节原样。"""
-    import text as TX
-    T = TX.Text()
+def identity_text(rom, stress):
+    """恒等版：每句的文字不变，只是改用虚拟字块重新编码。
+    原文里正好占着页标记码位的 12 个汉字挪到第 1 页；压力模式下其余的字也都分散到各页。"""
+    T = text.Text()
     for k in range(NPAGES):
-        set_glyph(rom, 1, SLOT_LO+k, rom.chr[(MARK_LO+k)*16:(MARK_LO+k)*16+16])
-    W = TextWriter(rom, T); n = 0
-    for idx in range(2781):
-        sk = TX.skeleton(T, idx)
+        rom.chr[rom.tile(1, SLOT_LO + k)] = rom.chr[(MARK_LO+k)*16:(MARK_LO+k)*16+16]
+    W = SentenceWriter(rom, T); n = 0
+    for idx in range(text.NSENT):
+        sk = text.skeleton(T, idx)
         if not sk and T.ptr(1, idx) is None: continue
-        out = []
-        pend = False                      # 前一个字节是浊点标记：下一个字必须留在第 0 页
+        out = []; after_mark = False              # 前一个字节是浊点标记时，这个字必须留在第 0 页
         for blk, ops, info in sk:
-            if info["kind"] == "cmd": out += blk_code(blk) + list(ops)
-            else:
-                for b in info["chars"]:
-                    if MARK_LO <= b < MARK_LO+NPAGES: out += [0x80 | (VBLK+1), SLOT_LO + b - MARK_LO]
-                    elif stress and not pend and SLOT_LO+NPAGES <= b <= SLOT_HI:
-                        out += [0x80 | (VBLK + 1 + b % NPAGES), b]   # 压力模式：每个字都走页标记（各页此码位=第0页副本）
-                    else: out += [0x80 | VBLK, b]
-                    pend = b in (0x0E, 0x0F)
+            if info["kind"] == "cmd":
+                out += ([blk] if blk < 0x80 else [0x80 | blk >> 8, blk & 0xFF]) + list(ops)
+                continue
+            for b in info["chars"]:
+                if MARK_LO <= b < MARK_LO + NPAGES: out += [0x80 | (VBLK+1), SLOT_LO + b - MARK_LO]
+                elif stress and not after_mark and SLOT_LO + NPAGES <= b <= SLOT_HI:
+                    out += [0x80 | (VBLK + 1 + b % NPAGES), b]      # 各页这个码位都还是原字形
+                else: out += [0x80 | VBLK, b]
+                after_mark = b in (0x0E, 0x0F)
         W.put(idx, out); n += 1
-    print(f"恒等重编码 {n} 句，用到 PRG bank {TEXT_BANK0}..{W.bank}")
+    print(f"恒等重编码 {n} 句，用到 PRG bank {TEXT_BANK}..{W.bank}")
 
 def zh_text(rom, code, sym):
-    """正式汉化：译文填回原版骨架，新字形渲染进字库页，说话人名字块换成中文。"""
-    import text as TX, zh as ZH, font as F
-    T = TX.Text(); tr = ZH.load()
-    # 说话人块：同名的块共用一个名字串模板，但每个块的参数（说话人号/颜色）不同 -> 每块一槽不够用，
-    # 所以槽里只放「字符部分」相同的内容，按 (名字, 列数, 参数) 去重
+    """中文版：译文编码进句子数据，新字形画进字库页，说话人名字换成中文。"""
+    T = text.Text()
+    # 带名字的说话人块 -> 中文名
     names = {}
     for b in range(0x20, 0x80):
-        info = TX.block_info(T, b)
-        if info["kind"] != "cmd": continue
-        jp = ZH.speaker_name(info)
-        if jp: names[b] = (ZH.NAMES[jp], info)
-    E = ZH.Encoder(T, tr, extra="".join(n for n, _ in names.values()))
-    for ch, (pg, t) in E.code.items():
-        assert F.has(ch), f"字体缺字 {ch!r}"
-        set_glyph(rom, pg, t, F.tile(ch))
-    # 名字槽
-    slots = {}; idx_o = sym["name_idx"] - 0x6000 + RAM_LOAD; dat_o = sym["name_dat"] - 0x6000 + RAM_LOAD
+        info = text.block_info(T, b)
+        jp = zh.speaker_name(info) if info["kind"] == "cmd" else None
+        if jp: names[b] = (zh.NAMES[jp], info)
+    E = zh.Encoder(T, zh.load(), extra="".join(cn for cn, _ in names.values()))
+    for ch, (page, t) in E.code.items():
+        assert font.has(ch), f"字体里没有这个字：{ch!r}"
+        rom.chr[rom.tile(page, t)] = font.tile(ch)
+    # 中文名字串放进 RAM 代码镜像里的名字槽（每槽 32 字节：[长度][串]；内容相同的块共用一槽）
+    ram = sym["__RAMCODE_LOAD__"] - 0xA000 - RAM_ORG          # RAM 地址 -> 镜像内偏移
+    slots = {}
     for b, (cn, info) in sorted(names.items()):
-        cols = sum(1 for c in info["chars"] if c not in (0x0E, 0x0F))
-        pad = cols - len(cn) - 1; assert pad >= 0, (hex(b), cn)
-        lead = pad // 2; chars = [0xFE]*lead
+        cols = sum(1 for c in info["chars"] if c not in (0x0E, 0x0F))     # 原名字块占几列
+        pad = cols - len(cn) - 1; assert pad >= 0, (hex(b), cn)           # 列数不变：名字居中，「 留在最后一列
+        chars = [0xFE] * (pad // 2)
         for ch in cn:
-            pg, t = E.code[ch]; chars += [MARK_LO + pg - 1, t]
-        chars += [0xFE]*(pad - lead) + [0x11]
+            page, t = E.code[ch]; chars += [MARK_LO + page - 1, t]
+        chars += [0xFE] * (pad - pad // 2) + [0x11]
         buf = bytes([0x80 | len(chars)] + chars + [0x00, info["cmd"]]) + bytes(info["rest"])
-        assert len(buf) <= 24 and len(buf) < 32
+        assert len(buf) <= 24                                             # 引擎的块缓冲只有 24 字节
         if buf not in slots:
             slots[buf] = len(slots); assert len(slots) <= 24, "名字槽不够"
-            o = dat_o + slots[buf]*32; code[o] = len(buf); code[o+1:o+1+len(buf)] = buf
-        code[idx_o + b] = slots[buf] + 1
-    W = TextWriter(rom, T)
+            o = sym["name_dat"] + ram + slots[buf]*32
+            code[o] = len(buf); code[o+1:o+1+len(buf)] = buf
+        code[sym["name_idx"] + ram + b] = slots[buf] + 1
+    W = SentenceWriter(rom, T)
     for i in sorted(E.plan): W.put(i, E.bytes_for(i))
     print(f"汉化 {len(E.plan)} 句，新字形 {len(E.code)} 个（{max(p for p, _ in E.code.values())} 页），"
-          f"名字块 {len(names)} 个/{len(slots)} 槽，PRG bank {TEXT_BANK0}..{W.bank}，告警 {len(E.warn)}")
-    return E
+          f"名字块 {len(names)} 个/{len(slots)} 槽，PRG bank {TEXT_BANK}..{W.bank}，告警 {len(E.warn)}")
 
-RAM_LOAD = 0                          # RAMCODE 段在 bank 镜像里的偏移（assemble 后填）
-
-def build(out, stage=99, mode="identity"):
+def build(out, mode="zh", stage=3):
     rom = Rom()
-    code, sym = assemble(); code = bytearray(code)
-    global RAM_LOAD; RAM_LOAD = sym["__RAMCODE_LOAD__"] - 0xA000
-    # 复位末尾转去引导段（bank 64 @ $A000）
-    rom.patch(63, 0xE9BB, [0xA9, 0xC0, 0x8D, 0x15, 0x51, 0x4C, 0x00, 0xA0],
-                          [0xA9, 0xC0, 0x8D, 0x17, 0x40, 0x4C, 0x12, 0xEC])
-    assert sym["boot"] == 0xA000
-    n = relocate_exram(rom)
-    print(f"ExRAM 重定位 {n} 处")
-    if stage >= 2: exattr_hooks(rom, sym)
+    code, sym = assemble()
+    boot_and_relocate(rom, sym)
+    if stage >= 2: render_hooks(rom, sym)
     if stage >= 3:
         text_hooks(rom, sym); font_pages(rom)
         if mode == "zh": zh_text(rom, code, sym)
         else: identity_text(rom, stress=(mode == "stress"))
-    rom.prg[NEW_CODE_BANK*0x2000:(NEW_CODE_BANK+1)*0x2000] = code
+    rom.prg[CODE_BANK*0x2000:(CODE_BANK+1)*0x2000] = code
     rom.save(out)
     print("->", out)
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(BUILD, "msg.nes"))
-    ap.add_argument("--stage", type=int, default=99)
-    ap.add_argument("--mode", default="identity", choices=["identity", "stress", "zh"])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", default="zh", choices=["zh", "identity", "stress"])
+    ap.add_argument("--stage", type=int, default=3, choices=[1, 2, 3])
+    ap.add_argument("--out", help="输出路径，默认 build/<mode>.nes（--stage 1/2 时为 build/stage<N>.nes）")
     a = ap.parse_args()
-    build(a.out, a.stage, a.mode)
+    out = a.out or os.path.join(BUILD, f"stage{a.stage}.nes" if a.stage < 3 else f"{a.mode}.nes")
+    build(out, a.mode, a.stage)

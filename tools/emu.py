@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Mesen 无头驱动：跑一段 Lua，拿回 stdout / 截图 / 存档。
+"""Mesen 无头驱动：让模拟器跑一段 Lua，把日志、截图、存档取回来。其他工具都建在它上面。
 
-用法（库）：
-    from emu import run
-    r = run(rom, lua_body, frames=600, inputs="mashA", load="x.mss", save="y.mss")
-    r.out  -> stdout 文本行；r.shots -> {tag: png路径}
+    from emu import run, ORIG
+    r = run(rom, lua, load="x.mss")     # r.out 日志行，r.shots {名字: png 路径}，r.states {名字: 存档字节}
 
-Lua 侧可用的预置函数：rd(a) wr(a,v) shot(tag) log(fmt,...) press(buttons) 以及回调注册
-on_frame(fn)（每帧末调用，参数=帧号）。脚本结束用 finish()。
+Lua 里可以直接用这些（见下面的 PRELUDE）：
+    rd(a) rdw(a) wr(a, v)     读字节 / 读字 / 写字节（无副作用的调试读写）
+    log(fmt, ...)             输出一行日志
+    shot(名字)                截图
+    press{a=true, down=true}  设置手柄（一直保持到下次调用）
+    on_frame(function(f) ... end)   每帧结束时调用，f 是帧号
+    save_state(名字)          存档（下一次 NMI 时执行）
+    finish()                  结束运行
+
+帧号从「游戏第一次打开渲染」那一帧数起，这样原版和汉化版的帧号才对得上（汉化版开机要多花几帧）。
+读档续玩时在 Lua 开头写 SYNC=false，从读档那一刻数起。Mesen 无头模式的注意事项见 docs/TOOLS.md。
 """
 import os, re, subprocess, tempfile, sys
 

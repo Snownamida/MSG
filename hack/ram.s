@@ -23,8 +23,8 @@
 ; =====================================================================
 .import __RAMCODE_LOAD__, __RAMCODE_RUN__, __RAMCODE_SIZE__
 
-MARK_LO   = $F0            ; 页标记 tile 码：$F0..$F0+NPAGES-1 -> 第 1..NPAGES 页
-NPAGES    = 12
+; NPAGES（字库页数）、MARK_LO（页标记起始 tile 码）、VBLK（虚拟字块的起始高字节）
+; 由 build.py 用 -D 传入，定义在 tools/zh.py。
 ; 两张 nametable 各有一份影子（tile+属性，1024 字节）和一份「ExRAM 镜像」（960 字节）。
 ; 低字节都对齐到 $20，这样四个数组可以共用同一个 Y 变址；每份影子之前的 32 字节恒为 0
 ; （第 0 行取「上一格」时读到的就是它）。
@@ -214,9 +214,9 @@ ex_rebuild:
 rb_next:
     ldx rb_row
     cpx #30
-        bcc far0
+        bcc rb_cont
     jmp rb_out
-far0:
+rb_cont:
     txa
     lsr
     lsr
@@ -290,9 +290,9 @@ rb_q0:  sta rb_v
     bne rb_col
     inc rb_row
     dec rb_n
-        beq far1
+        beq rb_loop
     jmp rb_next
-far1:
+rb_loop:
 rb_out:
     rts
 rb_cell:
@@ -438,18 +438,18 @@ ex_drain:
 ; 数据 = src 操作数,X（srcinc 为 NOP 时是填充）。出口 X 前进 ex_len。
 ex_run:
     lda ex_len
-        bne far2
+        bne xr_ok1
     jmp xr_skip
-far2:
+xr_ok1:
     lda ex_hi
     cmp #$20
-        bcs far3
+        bcs xr_ok2
     jmp xr_skip
-far3:
+xr_ok2:
     cmp #$30
-        bcc far4
+        bcc xr_ok3
     jmp xr_skip
-far4:
+xr_ok3:
     ldy #$00
     and #$08                ; 原版约定：$28xx-$2Bxx = NT1，其余 = NT0
     bne xr_p1
@@ -947,7 +947,6 @@ bh_ld2:
     bne bh_ncp
     rts
 
-VBLK = $0C
 
 ; ------------------------------ 变量 ----------------------------------
 exmode:  .byte $02, $02, $02, $02      ; 各分屏区的 $5104 值

@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
-"""递归下降反汇编：给代码 bank(59-63) 建立「哪些字节是指令」的映射。
+"""找出原版代码里所有访问 MMC5 ExRAM 的指令（把工作内存搬出 ExRAM 时用）。
 
-种子 = 中断向量 + CDL 标记的代码字节 + 手工补充的跳转表入口（SEEDS/TABLES）。
-bank 59-62 运行于 $8000（经 $5114 换入），bank 63 固定于 $E000。
-codemap(rom) -> {bank: {cpu地址: 指令长度}}
+做法：对代码 bank 59–63 做递归下降反汇编，弄清哪些字节是指令。
+  1. 确定的代码：从中断向量和 CDL（一次实际游玩记录下的「执行过的字节」）出发，顺着跳转/调用走。
+  2. 推测的代码：CDL 没执行过的部分，从「终止指令后的下一个字节」和「指针表的目标」出发试探，
+     整段都能合法反汇编才算数。
+  3. 还剩下的零星候选（形如「绝对寻址指令 + ExRAM 地址」的字节）：从它自己出发试探，合法才收。
+     人工逐条看过，唯一的误报记在 EXCLUDE。
+
+bank 59–62 都以 $8000 为基址运行（经 $5114 换入），bank 63 固定在 $E000。
+
+    python3 tools/codemap.py        打印各 bank 的代码覆盖率和 ExRAM 访问点统计
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -13,21 +20,7 @@ CODE_BANKS = [59, 60, 61, 62, 63]
 ORG = {59: 0x8000, 60: 0x8000, 61: 0x8000, 62: 0x8000, 63: 0xE000}
 CDL = os.path.join(ROOT, "roms", "Metal Slader Glory (Japan).cdl")
 
-# 手工种子（逐步由分析补充）：(bank, cpu地址)
-INLINE = {0xE270: 2}   # JSR 后跟内联参数的例程：目标 -> 参数字节数
-SEEDS = []
-# 指针表：(bank, 表起始cpu, 项数, 步长, 指针在项内偏移, 目标bank或None=同bank)
-TABLES = []
-
-def load_extra():
-    p = os.path.join(ROOT, "tools", "seeds.txt")
-    if not os.path.exists(p): return
-    for ln in open(p):
-        ln = ln.split("#")[0].split()
-        if not ln: continue
-        if ln[0] == "seed": SEEDS.append((int(ln[1]), int(ln[2], 16)))
-        if ln[0] == "table":   # table bank start count step ofs [targetbank] [minus1]
-            TABLES.append(tuple(int(x, 16) if i == 1 else int(x) for i, x in enumerate(ln[1:])))
+INLINE = {0xE270: 2}   # 调用后面跟着内联参数的例程：目标地址 -> 参数字节数
 
 def _run(work, data, cm, bad):
     while work:
@@ -47,22 +40,12 @@ def _run(work, data, cm, bad):
 
 def codemap(rom=ORIG, use_cdl=True):
     P = prg(rom)[:0x80000]
-    load_extra()
     data = {b: P[b*0x2000:(b+1)*0x2000] for b in CODE_BANKS}
     cm = {b: {} for b in CODE_BANKS}
     work = []
     v = data[63]
     for a in (0xFFFA, 0xFFFC, 0xFFFE):
         work.append((63, v[a-0xE000] | v[a-0xE000+1] << 8))
-    work += SEEDS
-    for t in TABLES:
-        b, start, cnt, step, ofs = t[:5]; tb = t[5] if len(t) > 5 else b; adj = t[6] if len(t) > 6 else 0
-        d = data[b]; o = ORG[b]
-        for i in range(cnt):
-            j = start - o + i*step + ofs
-            tgt = (d[j] | d[j+1] << 8) + adj
-            if tgt >= 0xE000: work.append((63, tgt))
-            elif 0x8000 <= tgt < 0xA000: work.append((tb, tgt))
     if use_cdl and os.path.exists(CDL):
         c = open(CDL, "rb").read()
         for b in CODE_BANKS:
@@ -85,13 +68,6 @@ def codemap(rom=ORIG, use_cdl=True):
                     work.append((b, a))
         if not work: break
     return cm, data, bad
-
-if __name__ == "__main__":
-    cm, data, bad = codemap()
-    for b in CODE_BANKS:
-        cov = sum(cm[b].values()); print(f"bank {b}: {len(cm[b])} 条指令, {cov} 字节 ({cov*100//0x2000}%)")
-    print("非法指令落点:", [(b, hex(a)) for b, a in bad][:20])
-
 
 # ---------------- 推测性扩展：把 CDL 没执行过的代码也找出来 ----------------
 def _spec(b, start, data, cm, cover):
@@ -155,7 +131,7 @@ def codemap_full(rom=ORIG):
     return cm, data, spec
 
 
-# ---------------- ExRAM 访问点（重定位用） ----------------
+# ---------------- 访问 ExRAM 的指令 ----------------
 ABS_OPS = None
 EXCLUDE = {(61, 0x9CB8)}       # 人工核对：数据（递增字节表），不是指令
 EX_LO, EX_HI = 0x5B00, 0x5FFF  # 含 $5BFF,X 这类以 ExRAM 前一页为基址的变址访问
@@ -184,9 +160,12 @@ def exram_sites(rom=ORIG):
                 out.append((b, a, v))
     return out
 
-if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "exram":
-    s = exram_sites(); print(len(s), "处")
+if __name__ == "__main__":
+    cm, data, spec = codemap_full()
+    for b in CODE_BANKS:
+        cov = sum(cm[b].values())
+        print(f"bank {b}: {len(cm[b])} 条指令，{cov} 字节（{cov*100//0x2000}%），其中推测得到 {len(spec[b])} 条")
+    s = exram_sites()
     from collections import Counter
-    print(sorted(Counter(b for b, _, _ in s).items()))
-    print("操作数范围", hex(min(v for _, _, v in s)), hex(max(v for _, _, v in s)))
-    print("基址<5C00:", sorted({hex(v) for _, _, v in s if v < 0x5C00}))
+    print(f"访问 ExRAM 的指令 {len(s)} 处，按 bank：{sorted(Counter(b for b, _, _ in s).items())}")
+    print(f"操作数范围 ${min(v for _, _, v in s):04X}-${max(v for _, _, v in s):04X}")

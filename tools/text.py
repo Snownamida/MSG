@@ -1,43 +1,36 @@
 #!/usr/bin/env python3
-"""文本系统解码（按引擎例程 $F01D/$EF96/$EFB9 的实际算法写，不靠猜）。
+"""原版文本数据的解码，照着引擎例程（$F01D / $EF96 / $EFB9）的算法写。格式说明见 docs/ENGINE.md 第 5 节。
 
-三张「库」表，每项 3 字节，基址写在 PRG 开头 12 字节里（$EECE 载入）：
-  PRG[0..2]   起始脚本指针
-  PRG[3..5]   库0 (bank, lo, hi)  —— 脚本/菜单入口
-  PRG[6..8]   库1                 —— 句子 -> 块串指针
-  PRG[9..11]  库2                 —— 块 -> PPU 串
-  表项地址：t = 序号*3 + (hi<<8|lo)；bank = 基bank + (t>>13)；偏移 = t & $1FFF
-库0/库1 表项 (b0,b1,b2) -> 指针 bank=b0, 地址=$A000+((b2<<8)|b1)
-库2 表项 -> bank=b0&$3F, 地址=$A000+((b2&$1F)<<8|b1), 长度=((b0>>6)<<3)|(b2>>5)
-  PPU 串首字节为 0 时是「特殊串」：缓冲 = [串[1]|$80] + 串[2 : 2+长度]
-块串：字节 <$80 为单字节块或控制码，>=$80 为双字节块 ((b&$7F)<<8|下一字节)，0 结束。
+    python3 tools/text.py        打印三张库表的基址，以及句子里用到的全部特殊块
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from d6502 import ORIG
 
-CTRL2 = {0x05, 0x07, 0x0B, 0x0C, 0x13, 0x14, 0x16, 0x18}   # 带 1 字节参数的控制码
-CTRL3 = {0x0F, 0x10, 0x12, 0x17}                           # 带 2 字节参数
+NSENT = 2781      # 句子总数（库1 的项数；引擎从 0 数）
 
 class Text:
     def __init__(self, rom=ORIG):
         d = open(rom, "rb").read()
         self.p = d[16:16 + d[4]*16384]
-        h = self.p[:12]
+        h = self.p[:12]                    # PRG 开头 12 字节：起始脚本指针 + 三张库表的 (bank, 基址低, 基址高)
         self.lib = [(h[3+3*i] & 0x7F, h[4+3*i] | h[5+3*i] << 8) for i in range(3)]
 
     def entry(self, lib, idx):
+        """-> (3 字节表项, 它在 PRG 里的偏移)"""
         bank, base = self.lib[lib]
         o = bank*0x2000 + base + idx*3
         return self.p[o:o+3], o
 
-    def ptr(self, lib, idx):            # 库0/库1 -> PRG 偏移
+    def ptr(self, lib, idx):
+        """库0 / 库1 的表项 -> 它指向的 PRG 偏移；全 0 的空项返回 None"""
         (b0, b1, b2), _ = self.entry(lib, idx)
         if not (b0 | b1 | b2): return None
         return (b0 & 0x7F)*0x2000 + (b2 << 8 | b1)
 
     def block(self, idx):
-        """-> (special, bytes)：引擎放进 $0469 缓冲的内容（不含首个计数字节）。"""
+        """库2：块 -> (是否特殊块, 字节)。
+        普通块的字节就是要显示的 PPU 串；特殊块的字节是 [字符数][字符…][操作数个数][命令号][参数…]"""
         (b0, b1, b2), _ = self.entry(2, idx)
         o = (b0 & 0x3F)*0x2000 + ((b2 & 0x1F) << 8 | b1)
         n = ((b0 >> 6) << 3) | (b2 >> 5)
@@ -45,52 +38,21 @@ class Text:
             return True, bytes([self.p[o+1]]) + self.p[o+2:o+2+n]
         return False, self.p[o:o+n]
 
-    def sentence(self, idx):
-        """-> [('c', bytes) 控制码 | ('b', 块号)]；idx 为引擎的 0 起句号"""
-        o = self.ptr(1, idx); out = []
-        if o is None: return out
-        while True:
-            b = self.p[o]
-            if b == 0: break
-            if b in CTRL3: out.append(("c", self.p[o:o+3])); o += 3
-            elif b in CTRL2: out.append(("c", self.p[o:o+2])); o += 2
-            elif b >= 0x80: out.append(("b", (b & 0x7F) << 8 | self.p[o+1])); o += 2
-            else: out.append(("b", b)); o += 1
-        return out
-
-if __name__ == "__main__":
-    T = Text()
-    print("库基址:", [(b, hex(o)) for b, o in T.lib], "头:", T.p[:12].hex(" "))
-    from collections import Counter
-    sp = Counter(); used = Counter()
-    for i in range(2781):
-        for k, v in T.sentence(i):
-            if k == "b": used[v] += 1
-    print("用到的块数", len(used), "最大块号", hex(max(used)))
-    spec = {}
-    for b in sorted(used):
-        s, d = T.block(b)
-        if s: spec[b] = d
-    print("特殊块", len(spec))
-    for b, d in spec.items(): print(f"  {b:04X} x{used[b]:4d}  {d.hex(' ')}")
-
-
-# ---------------------------- 句子骨架 ----------------------------
 def block_info(T, b):
-    """-> dict(kind, chars, nops, cmd)。kind: 'text' 普通字块 / 'cmd' 特殊块"""
-    s, d = T.block(b)
-    if not s: return dict(kind="text", chars=d)
+    """-> dict。kind='text'：普通字块，chars=PPU 串。
+    kind='cmd'：特殊块，chars=它显示的字符，nops=块串里紧跟的操作数个数，cmd=命令号，rest=命令后的 2 字节参数"""
+    special, d = T.block(b)
+    if not special: return dict(kind="text", chars=d)
     c = d[0] & 0x7F
     return dict(kind="cmd", chars=d[1:1+c], nops=d[1+c], cmd=d[2+c], rest=d[3+c:5+c])
 
 def skeleton(T, idx, _cache={}):
-    """句子 -> [(块号, 操作数bytes, info)]，操作数个数由特殊块自己声明（不再硬编码控制码表）。"""
+    """句子 idx（从 0 数）-> [(块号, 操作数, block_info)]。空句返回 []。"""
     o = T.ptr(1, idx); out = []
     if o is None: return out
     p = T.p
-    while True:
+    while p[o]:
         b = p[o]
-        if b == 0: break
         if b >= 0x80: blk = (b & 0x7F) << 8 | p[o+1]; o += 2
         else: blk = b; o += 1
         if blk not in _cache: _cache[blk] = block_info(T, blk)
@@ -99,3 +61,16 @@ def skeleton(T, idx, _cache={}):
             ops = p[o:o+info["nops"]]; o += info["nops"]
         out.append((blk, ops, info))
     return out
+
+if __name__ == "__main__":
+    T = Text()
+    print("库表 (bank, 基址):", [(b, f"${o:04X}") for b, o in T.lib])
+    used = {}
+    for i in range(NSENT):
+        for blk, ops, info in skeleton(T, i): used[blk] = used.get(blk, 0) + 1
+    print(f"句子里用到 {len(used)} 种块，最大块号 ${max(used):04X}")
+    print("特殊块（块号 次数 字符 | 操作数个数 命令号 参数）:")
+    for b in sorted(used):
+        info = block_info(T, b)
+        if info["kind"] == "cmd":
+            print(f"  {b:02X} x{used[b]:<5d} {info['chars'].hex(' '):24s} | {info['nops']} {info['cmd']:02X} {info['rest'].hex(' ')}")

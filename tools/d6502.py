@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""6502 反汇编（表驱动）。dis(data, org, start, end) -> 行列表；命令行：d6502.py <bank> <cpu起> <cpu止>"""
+"""6502 反汇编。
+
+    python3 tools/d6502.py 63 F8AA F978 [rom]     反汇编 PRG bank 63 的 $F8AA-$F978
+bank 59–62 的代码以 $8000 为基址，bank 63 以 $E000 为基址（地址的高 3 位决定基址，照实填 CPU 地址即可）。
+"""
 import sys, os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ORIG = os.path.join(ROOT, "roms", "Metal Slader Glory (Japan).nes")

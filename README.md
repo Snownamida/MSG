@@ -1,51 +1,57 @@
 # 合金月神（Metal Slader Glory）中文化
 
 [HAL 研究所 1991 年的 FC 冒险游戏《Metal Slader Glory》](https://en.wikipedia.org/wiki/Metal_Slader_Glory)
-的汉化工程。目标：**能在真机上运行的 100% 汉化 ROM**。
-
-2026-12 起整个方案推倒重来（旧实现在 git 历史里）。新方案用 MMC5 的扩展属性模式让屏幕上
-每一格自选字库页，中文字数不再受「每屏 256 字」限制，也不需要测绘哪句话在哪个场景显示。
+的汉化。目标是**能在真机上运行的完整中文版**。
 
 ## 现状
 
-- 全部 2781 句译文已能编码进 ROM；开场动画、第一章开头的对话 / 指令菜单、CONTINUE 密语屏
-  在模拟器里显示为中文。
-- 引擎层的改动有自动化回归：把原文按新编码重写的「恒等构建」与原版 9000 帧逐像素一致。
-- **还没有通关验证，也没有真机验证。** 详见 [docs/STATUS.md](docs/STATUS.md)。
+- 全部 2781 句都已译出并编码进 ROM。
+- 在模拟器里，从开场到第二章显示都正常：对话、菜单、说话人名字和颜色、读档用的密语屏。
+- 再往后的章节还没有实际走到；**没有做过真机测试**。
+
+详情和已知问题见 [docs/STATUS.md](docs/STATUS.md)。
+
+## 做法
+
+原版对话框只能用一套 256 个字的字库，中文要 1400 多个字。汉化版改用 MMC5 芯片的「扩展属性模式」，
+让屏幕上每一格各自选用字库页，字数不再受限。原理见 [docs/HACK.md](docs/HACK.md)。
+
+汉化版 ROM 是 1MB 程序 + 1MB 图形，需要 8KB 卡带 RAM 和完整的 MMC5 支持。
 
 ## 构建
 
-需要 Python 3（Pillow、fontTools）、cc65、Mesen（测试用）。ROM 请自备，放到
-`roms/Metal Slader Glory (Japan).nes`（不随仓库分发）。
+需要 Python 3（带 Pillow、fontTools）和 cc65；跑测试还需要 Mesen。
+原版 ROM 请自备，放到 `roms/Metal Slader Glory (Japan).nes`。
 
 ```bash
-python3 hack/build.py --mode zh --out build/zh.nes
+make zh
 ```
 
-产物是 1MB PRG + 1MB CHR 的 MMC5 ROM，需要 8KB 卡带 RAM 和完整的 MMC5 扩展属性支持。
+产物是 `build/zh.nes`。其他命令看 `make help`。
 
 ## 目录
 
 ```
-hack/         补丁本体：ram.s（新增的 6502 代码）、build.py（打补丁 / 组装 ROM）
-tools/        模拟器驱动、反汇编、文本解码、译文编码、回归与浸泡测试
-translation/  译文 struct_full.tsv（2781 句）与术语表
-fonts/        Fusion Pixel Font（OFL）
-docs/         知识文档
-roms/ build/  自备 ROM / 构建产物（均不入库）
+hack/          补丁：ram.s 是新增的 6502 代码，build.py 把它和译文、字库一起写进 ROM
+tools/         测试、反汇编、文本解码、译文编码等脚本
+translation/   译文和翻译约定
+fonts/         Fusion Pixel 像素字体
+docs/          文档
+roms/          自备的原版 ROM（不入库）
+build/         构建产物和测试输出（不入库）
 ```
 
 ## 文档
 
-| 文档 | 内容 |
+| 文档 | 讲什么 |
 |---|---|
-| [docs/HACK.md](docs/HACK.md) | 汉化方案：原理、补丁清单、内存布局、验证手段 |
-| [docs/ENGINE.md](docs/ENGINE.md) | 引擎事实：内存映射、分屏、写屏路径、文本数据格式 |
-| [docs/TOOLS.md](docs/TOOLS.md) | 工具与能力清单：有什么、什么时候用哪个 |
-| [docs/STATUS.md](docs/STATUS.md) | 已验证 / 未验证 / 已知问题 / 真机注意事项 / 对旧结论的订正 |
-| [translation/GLOSSARY.md](translation/GLOSSARY.md) | 人名、术语、翻译规则 |
+| [docs/STATUS.md](docs/STATUS.md) | 现状：验证过什么、还不知道什么、已知毛病、真机要求、接下来做什么 |
+| [docs/HACK.md](docs/HACK.md) | 汉化是怎么做的：原理和每一处改动 |
+| [docs/ENGINE.md](docs/ENGINE.md) | 游戏引擎的事实：内存、画面、写屏、文本数据 |
+| [docs/TOOLS.md](docs/TOOLS.md) | 工具清单：有什么、什么时候用哪个 |
+| [translation/README.md](translation/README.md) | 译文的格式、记号、人名和术语 |
 
 ## 许可
 
-代码 MIT © Snownamida。游戏文本 / 剧本版权归 HAL 研究所，逆向与译文仅供研究和爱好者翻译交流。
-字体 Fusion Pixel Font 为 OFL 授权。
+代码 MIT © Snownamida。游戏文本和剧本的版权属于 HAL 研究所，逆向和译文仅供研究与爱好者交流。
+字体 [Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) 按 OFL 授权。

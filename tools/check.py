@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""回归对比：同一份按键脚本分别跑原版与构建版，逐检查点比较画面，并监视构建版有没有
-漏网的 ExRAM 访问（重定位后游戏代码不该再碰 $5C00-$5FFF）。
-    python3 tools/check.py build/msg.nes [帧数] [检查间隔]
+"""回归：同一份按键脚本分别跑原版和构建版，逐个检查点比较画面是否完全相同，
+同时盯着构建版里游戏代码有没有再去访问 ExRAM（工作内存搬家之后不该有）。
+
+只对「画面本该和原版一样」的构建有意义：恒等版、压力恒等版、--stage 1 / 2 的构建。
+
+    python3 tools/check.py build/identity.nes [帧数=6000] [每隔多少帧比一次=250]
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""手动游玩器：按步骤脚本驱动游戏，每步可截图，可从存档续玩/存档。
+"""手动游玩器：照着一串步骤操作游戏，随时截图，可以读档接着玩、玩完存档。
 
     python3 tools/play.py <rom> "<步骤>" [--load x.mss] [--save y.mss] [--tag 名字]
-步骤（空格分隔）：
-    w120      等 120 帧
-    a b s t u d l r   按一下 A / B / Select / sTart / 上下左右（按 4 帧，再等 12 帧）
-    a*5       连按 5 次
-    shot      截图（文件 build/play/<tag>_<序号>.png）
-    A30       每 30 帧按一次 A 并截图…不常用，见 mash
-    mash600   每 20 帧按一次 A，持续 600 帧
-存档只存模拟器状态；注意存档里含卡带 RAM（补丁代码），换了构建就要重新生成。
+
+步骤用空格隔开：
+    w120              等 120 帧
+    a b s t u d l r   按一下 A / B / Select / Start / 上 / 下 / 左 / 右
+    a*5               连按 5 次
+    mash600           每 20 帧按一次 A，持续 600 帧
+    shot              截图，存成 build/play/<名字>_<序号>.png
+
+例：从开机走到标题菜单并存档（任意键跳过开场；菜单里按「上」才是 CONTINUE）
+    python3 tools/play.py build/zh.nes "w300 d w1000 d w400 shot" --save build/play/title.mss
+
+存档里含卡带 RAM，也就含补丁代码：重新构建过 ROM，旧存档就不能用了。
 """
 import os, sys, argparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

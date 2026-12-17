@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""CHR 工具：tile <-> 像素；把一个 4KB bank 画成 16x16 图集。"""
+"""看图形数据：tile 与像素互转；把一个 4KB 的 CHR bank（256 个 tile）画成 16×16 的图集。
+
+    python3 tools/chr.py 0 build/bank0.png                    原版字库
+    python3 tools/chr.py 129 build/page1.png build/zh.nes     中文版的字库第 1 页
+"""
 import os, sys
 from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

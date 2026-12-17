@@ -1,24 +1,14 @@
-# MSG（合金月神汉化）工作须知
+# 在这个仓库里干活
 
-开工前先读 `docs/STATUS.md`（现状与遗留问题）和 `docs/TOOLS.md`（手里有什么工具）。
-改引擎补丁前读 `docs/HACK.md`。
+先读 `docs/STATUS.md`（现状）和 `docs/TOOLS.md`（工具）。要改补丁再读 `docs/HACK.md`。
 
 ## 规矩
 
-- **改了 `hack/ram.s` 或 `hack/build.py` 的补丁点，必须跑回归**（恒等 + 压力恒等，各 9000 帧，
-  命令在 `docs/STATUS.md` 第 1 节）。两者全绿再看中文版。
-- 结论要有证据：反汇编读出来的，或模拟器里测出来的。没验证的写进 `docs/STATUS.md` 的「未验证」，
-  不要写成事实。文档里只留现状，过程和流水账不进文档。
-- 新增补丁用 `rom.patch(bank, cpu, 新字节, 旧字节)`，一定带旧字节校验。
-- 替换原版延时循环（IRQ 里的）要逐周期核对。
-- Mesen 存档里含补丁代码，换了构建旧存档就作废。
-- 跑长时间测试时，把 ROM 复制一份再跑，别在测试中途重新构建同一个文件。
-
-## 常用命令
-
-```bash
-python3 hack/build.py --mode zh --out build/zh.nes          # 中文版
-python3 tools/play.py build/zh.nes "w300 d w1000 d w400 shot"   # 走到标题菜单并截图
-python3 tools/zh.py enc                                      # 译文编码统计与告警
-python3 tools/soak.py build/zh.nes 90000 1 3000              # 浸泡测试
-```
+- 改了 `hack/ram.s` 或 `hack/build.py` 里的钩子，跑 `make check`。通过了再看中文版。
+- 只整理代码、不想改变行为时，改之前记下各构建产物的哈希，改完要求逐字节相同。
+- 改了译文，跑 `make lint`，告警必须是 0。
+- 写进文档的结论要有证据：从反汇编读出来的，或在模拟器里测出来的。没验证的写进 `docs/STATUS.md` 的「还不知道的」。
+- 文档只写现状，不写过程。几份文档说法要一致：改了一处，查一下别处有没有同一件事。
+- 加钩子用 `rom.patch(bank, 地址, 新字节, 旧字节)`，一定带旧字节。
+- 跑长时间测试前把 ROM 复制一份，别在测试中途重新构建同一个文件。
+- 这台机器禁止 `rm -rf`，删目录用 `trash`。
