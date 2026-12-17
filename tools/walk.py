@@ -20,14 +20,22 @@ local NT = emu.memType.nesNametableRam
 local EX = emu.memType.nesMapperRam
 local frame = 0
 -- ---------- 监视 ----------
-local leaks = {}
+local leaks = {}; local nleak = 0
+-- LEAKMODE: "pc"  每次访问都查 PC（排除补丁自己的代码）——准，但补丁写 ExRAM 多的场面会很慢
+--           "any" 任何访问都算（给 --stage 1 的构建用：那里补丁自己不碰 ExRAM），几乎零开销
+--           "off" 不监视
 local function cb(kind) return function(addr, val)
+  if LEAKMODE == "any" then
+    if frame < 5 then return end                 -- 引导段清零 ExRAM
+    nleak = nleak + 1
+    if nleak > 40 then return end
+  end
   local pc = emu.getState()["cpu.pc"]
-  if (pc >= 0x6000 and pc < 0x8000) or (pc >= 0xA000 and pc < 0xC000) then return end
+  if LEAKMODE == "pc" and ((pc >= 0x6000 and pc < 0x8000) or (pc >= 0xA000 and pc < 0xC000)) then return end
   local k = string.format("%s $%04X pc=%04X", kind, addr, pc)
   if not leaks[k] then leaks[k] = true; log("LEAK %s frame=%d scene=%02X", k, frame, rd(0x450)) end
 end end
-if HACKED then
+if HACKED and LEAKMODE ~= "off" then
   emu.addMemoryCallback(cb("R"), emu.callbackType.read, 0x5C00, 0x5FFF)
   emu.addMemoryCallback(cb("W"), emu.callbackType.write, 0x5C00, 0x5FFF)
 end
@@ -42,7 +50,7 @@ local function is_mark(v) return v >= 0xF0 and v <= 0xFB end
 local nshot = 0; local warned = {}
 local function audit(tag)
   -- 两张表里有没有页标记；占着 ExRAM 的那张表逐格核对页号
-  if not HACKED then return end
+  if not HACKED or NOAUDIT then return end
   local act, rb, top, m1 = rd(EX_ACT), rd(RB_ROW), rd(NT_TOP), rd(EXMODE + 1)
   for pg = (rd(0x450) == 0) and 0 or 1, 1 do      -- NT0 平时是 CG，里面的 $F0-$FB 不是页标记
     local marks, bad = 0, 0
@@ -260,6 +268,8 @@ def main():
     ap.add_argument("rom"); ap.add_argument("tag", nargs="?", default="w")
     ap.add_argument("--stages", default="1-6"); ap.add_argument("--shots", action="store_true")
     ap.add_argument("--maxf", type=int, default=1500000)
+    ap.add_argument("--leak", default="pc", choices=["pc", "any", "off"], help="ExRAM 漏网监视方式，见脚本内 LEAKMODE 注释")
+    ap.add_argument("--no-audit", action="store_true", help="不核对 ExRAM 页号（给没有扩展属性的 --stage 1 构建用）")
     ap.add_argument("--crawl", action="store_true", help="不用既定路线，轮流选遍每个菜单项")
     ap.add_argument("--save-scene", help="第一次在该场景(十六进制)进入菜单时存档到 <输出目录>/scene.mss")
     a = ap.parse_args()
@@ -269,9 +279,9 @@ def main():
     for k, ln in enumerate(route):
         if ln.startswith("    "): n += 1; route[k] = f"    L({k+1}); " + ln.strip()
     hacked = os.path.getsize(a.rom) > 1100000
-    pre = f"CRAWL={'true' if a.crawl else 'false'}\nHACKED={'true' if hacked else 'false'}\nSHOTS={'true' if a.shots else 'false'}\nFIRST={lo}\nLAST={hi}\nMAXF={a.maxf}\n"
+    pre = f"LEAKMODE='{a.leak}'\nNOAUDIT={'true' if a.no_audit else 'false'}\nCRAWL={'true' if a.crawl else 'false'}\nHACKED={'true' if hacked else 'false'}\nSHOTS={'true' if a.shots else 'false'}\nFIRST={lo}\nLAST={hi}\nMAXF={a.maxf}\n"
     pre += f"SAVESCENE={('0x' + a.save_scene) if a.save_scene else 'nil'}\n"
-    if hacked:
+    if hacked and not a.no_audit:
         lbl = {l.split()[2].lstrip('.'): int(l.split()[1], 16) for l in open(os.path.join(ROOT, "build", "ram.lbl"))}
         pre += f"EX_ACT={lbl['ex_act']}\nRB_ROW={lbl['rb_row']}\nNT_TOP={lbl['nt_top']}\nEXMODE={lbl['exmode']}\n"
     out = os.path.join(ROOT, "build", "walk", a.tag); os.makedirs(out, exist_ok=True)
